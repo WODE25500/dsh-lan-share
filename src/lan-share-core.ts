@@ -13,8 +13,8 @@
  */
 
 import { createServer, type Server } from 'node:http'
-import { readdirSync, statSync, createReadStream, createWriteStream, mkdirSync, rmSync, renameSync, existsSync } from 'node:fs'
-import { join, resolve, relative, extname, basename, dirname } from 'node:path'
+import { readdirSync, statSync, createReadStream, createWriteStream, mkdirSync, rmSync, renameSync, existsSync, realpathSync } from 'node:fs'
+import { join, resolve, relative, extname, basename, dirname, isAbsolute, sep } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -74,9 +74,24 @@ export function randomToken(bytes = 16): string {
 /** 校验路径位于根内；越界抛错。 */
 export function resolveSafe(root: string, p: string): string {
   const abs = resolve(root, p || '.')
-  const rel = relative(resolve(root), abs)
-  if (rel.startsWith('..') || rel.startsWith('..' + '\\') || rel.startsWith('..' + '/')) {
+  const rootResolved = resolve(root)
+  const rel = relative(rootResolved, abs)
+  // 字符串守卫：.. 穿越 / 跨盘绝对路径(Win 下 relative 会返回绝对路径)
+  if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
     throw new Error(`路径越界: ${p}`)
+  }
+  // 软链/别名指向根外：对最深的已存在祖先做 realpath，须仍落在根内
+  let probe = abs
+  while (!existsSync(probe) && probe !== dirname(probe)) probe = dirname(probe)
+  try {
+    const realProbe = realpathSync(probe)
+    const rrel = relative(realpathSync(rootResolved), realProbe)
+    if (rrel === '..' || rrel.startsWith('..' + sep) || isAbsolute(rrel)) {
+      throw new Error(`路径越界(解析后): ${p}`)
+    }
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith('路径越界')) throw e
+    throw new Error(`路径不可访问: ${p}`)
   }
   return abs
 }
@@ -133,22 +148,6 @@ export function countFiles(root: string, hideSensitive: boolean): { files: numbe
   return { files, dirs }
 }
 
-/** 上传文件（幂等：同名覆盖）。 */
-export function writeUpload(root: string, relPath: string, stream: IncomingMessage): Promise<{ bytes: number }> {
-  const abs = resolveSafe(root, relPath)
-  mkdirSync(dirname(abs), { recursive: true })
-  return new Promise((resolvePromise, reject) => {
-    const ws = createWriteStream(abs)
-    let bytes = 0
-    stream.on('data', (chunk: Buffer) => {
-      bytes += chunk.length
-    })
-    stream.pipe(ws)
-    ws.on('finish', () => resolvePromise({ bytes }))
-    ws.on('error', (err) => reject(err))
-  })
-}
-
 /** 删除文件或空目录。 */
 export function removeEntry(root: string, relPath: string): void {
   const abs = resolveSafe(root, relPath)
@@ -170,7 +169,7 @@ export function moveEntry(root: string, from: string, to: string): void {
 export function createShareServer(
   opts: LanShareOptions,
   state?: (s: Partial<LanShareState>) => void,
-): { server: Server; urls: string[]; token: string } {
+): { server: Server; urls: string[]; token: string; port: number; host: string } {
   const port = opts.port ?? DEFAULT_PORT
   const host = opts.host ?? '0.0.0.0'
   const root = resolve(opts.root ?? process.cwd())
@@ -235,7 +234,7 @@ export function createShareServer(
     state?.({ running: false, lastError: err.message })
   })
 
-  return { server, urls, token }
+  return { server, urls, token, port, host }
 }
 
 function handle(
@@ -268,6 +267,9 @@ function handle(
   if (p === '/api/download' && req.method === 'GET') {
     const rel = url.searchParams.get('path') || ''
     if (!rel) throw new Error('缺少 path 参数')
+    if (hideSensitive && (isSensitive(basename(rel), true) || rel.split(/[\\/]+/).some((s) => HIDDEN_DIRS.has(s)))) {
+      throw new Error('隐藏文件：禁止下载')
+    }
     const abs = resolveSafe(root, rel)
     if (!statSync(abs).isFile()) throw new Error('不是文件')
     const name = basename(abs)

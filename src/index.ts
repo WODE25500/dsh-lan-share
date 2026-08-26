@@ -24,11 +24,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { settingsNamespace } from '@deepseek-ai/dsh-settings'
 import Schema from '@deepseek-ai/schemastery'
-import { resolve, relative } from 'node:path'
 import {
   createShareServer,
   lanIps,
   countFiles,
+  resolveSafe,
   DEFAULT_PORT,
   DEFAULT_RATE_LIMIT,
   type LanShareState,
@@ -112,8 +112,8 @@ export function apply(ctx: Context): void {
     const urls = server ? server.urls : lanIps().map((ip) => `http://${ip}:${DEFAULT_PORT}/`)
     return {
       running: server !== null,
-      port: DEFAULT_PORT,
-      host: '0.0.0.0',
+      port: server ? server.port : DEFAULT_PORT,
+      host: server ? server.host : '0.0.0.0',
       root: currentRoot,
       readOnly: currentReadOnly,
       urls,
@@ -175,7 +175,6 @@ export function apply(ctx: Context): void {
         const settings = getSettings()
         stop()
         const ws = workspaceOf(exec)
-        currentRoot = args.dir ? ws : ws
         // dir 是工作区子目录
         const opts: LanShareOptions = {
           port: typeof args.port === 'number' ? args.port : settings.port,
@@ -229,12 +228,7 @@ export function apply(ctx: Context): void {
   )
 }
 
-/** 子目录安全拼接（工作区内）。 */
+/** 子目录安全拼接（工作区内，复用 resolveSafe 的越界+软链校验）。 */
 function joinSafe(root: string, sub: string): string {
-  const abs = resolve(root, sub)
-  const rel = relative(resolve(root), abs)
-  if (rel.startsWith('..') || rel.startsWith('..' + '\\') || rel.startsWith('..' + '/')) {
-    throw new Error(`目录越界: ${sub}`)
-  }
-  return abs
+  return resolveSafe(root, sub)
 }

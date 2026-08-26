@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createShareServer, resolveSafe, listDir, countFiles, randomToken } from '../src/lan-share-core.js'
@@ -42,6 +42,9 @@ describe('resolveSafe', () => {
     expect(() => resolveSafe(dir, '../evil.txt')).toThrow()
     expect(() => resolveSafe(dir, 'C:\\evil.txt')).toThrow()
     expect(() => resolveSafe(dir, '/abs/other.txt')).toThrow()
+  })
+  it('allows a filename that merely starts with dots (no traversal)', () => {
+    expect(() => resolveSafe(dir, '..foo')).not.toThrow()
   })
 })
 
@@ -95,6 +98,12 @@ describe('list & download', () => {
   it('rejects download escaping root', async () => {
     const r = await req(`/api/download?path=../outside.txt&token=${token}`)
     expect(r.status).toBe(400)
+  })
+  it('rejects downloading a hidden sensitive file even by direct path', async () => {
+    const r = await req(`/api/download?path=.env&token=${token}`)
+    expect(r.status).toBe(400)
+    const r2 = await req(`/api/download?path=secret.key&token=${token}`)
+    expect(r2.status).toBe(400)
   })
 })
 
@@ -168,6 +177,25 @@ describe('read-only mode', () => {
       expect(r.status).toBe(400)
     } finally {
       await new Promise<void>((r) => ro.server.close(() => r()))
+    }
+  })
+})
+
+describe('symlink containment', () => {
+  it('rejects a path that resolves through a symlink outside root', () => {
+    const outside = join(tmpdir(), `dsh-lan-share-outside-${Math.random().toString(36).slice(2)}`)
+    mkdirSync(outside)
+    writeFileSync(join(outside, 'secret.txt'), 'outside-secret')
+    try {
+      symlinkSync(outside, join(dir, 'link'), 'junction')
+      expect(() => resolveSafe(dir, 'link/secret.txt')).toThrow()
+    } finally {
+      rmSync(outside, { recursive: true, force: true })
+      try {
+        rmSync(join(dir, 'link'), { recursive: true, force: true })
+      } catch {
+        /* ignore */
+      }
     }
   })
 })

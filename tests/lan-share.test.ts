@@ -2,7 +2,7 @@ import { describe, expect, it, beforeAll, afterAll } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createShareServer, resolveSafe, listDir, countFiles, randomToken } from '../src/lan-share-core.js'
+import { createShareServer, resolveSafe, listDir, countFiles, randomToken, expiresAtFrom } from '../src/lan-share-core.js'
 
 let dir: string
 let server: ReturnType<typeof createShareServer>
@@ -197,6 +197,84 @@ describe('symlink containment', () => {
         /* ignore */
       }
     }
+  })
+})
+
+describe('open & credential access', () => {
+  async function serve(opts: Parameters<typeof createShareServer>[0]) {
+    const s = createShareServer({ root: dir, port: 0, ...opts })
+    await new Promise<void>((r) => s.server.listen(0, '127.0.0.1', r))
+    const p = (s.server.address() as { port: number }).port
+    return { s, p }
+  }
+  async function close(s: ReturnType<typeof createShareServer>) {
+    await new Promise<void>((r) => s.server.close(() => r()))
+  }
+
+  it('open mode allows access without any token', async () => {
+    const { s, p } = await serve({ allowOpenAccess: true })
+    try {
+      const r = await fetch(`http://127.0.0.1:${p}/api/list`)
+      expect(r.status).toBe(200)
+    } finally {
+      await close(s)
+    }
+  })
+
+  it('a read-role password can list/download but not upload', async () => {
+    const { s, p } = await serve({ credentials: [{ password: 'ro', role: 'read' }] })
+    try {
+      const list = await fetch(`http://127.0.0.1:${p}/api/list?password=ro`)
+      expect(list.status).toBe(200)
+      const down = await fetch(`http://127.0.0.1:${p}/api/download?path=hello.txt&password=ro`)
+      expect(down.status).toBe(200)
+      const up = await fetch(`http://127.0.0.1:${p}/api/upload?path=bad.txt&password=ro`, { method: 'POST', body: 'x' })
+      expect(up.status).toBe(400)
+    } finally {
+      await close(s)
+    }
+  })
+
+  it('an expired password is rejected', async () => {
+    const { s, p } = await serve({ credentials: [{ password: 'gone', role: 'read', expiresAt: Date.now() - 1000 }] })
+    try {
+      const r = await fetch(`http://127.0.0.1:${p}/api/list?password=gone`)
+      expect(r.status).toBe(401)
+    } finally {
+      await close(s)
+    }
+  })
+
+  it('password can be passed via X-Password header', async () => {
+    const { s, p } = await serve({ credentials: [{ password: 'hdr', role: 'read' }] })
+    try {
+      const r = await fetch(`http://127.0.0.1:${p}/api/list`, { headers: { 'X-Password': 'hdr' } })
+      expect(r.status).toBe(200)
+    } finally {
+      await close(s)
+    }
+  })
+
+  it('open mode ignores readOnly-independent write control', async () => {
+    const { s, p } = await serve({ allowOpenAccess: true, readOnly: true })
+    try {
+      const list = await fetch(`http://127.0.0.1:${p}/api/list`)
+      expect(list.status).toBe(200)
+      const up = await fetch(`http://127.0.0.1:${p}/api/upload?path=x.txt`, { method: 'POST', body: 'x' })
+      expect(up.status).toBe(400)
+    } finally {
+      await close(s)
+    }
+  })
+})
+
+describe('expiresAtFrom', () => {
+  it('parses hours/days/months/long', () => {
+    expect(expiresAtFrom('8h')!).toBeGreaterThan(Date.now() + 7 * 3600_000)
+    expect(expiresAtFrom('3d')!).toBeGreaterThan(Date.now() + 2 * 86400_000)
+    expect(expiresAtFrom('2mo')!).toBeGreaterThan(Date.now() + 59 * 86400_000)
+    expect(expiresAtFrom('long')).toBeUndefined()
+    expect(expiresAtFrom(undefined)).toBeUndefined()
   })
 })
 

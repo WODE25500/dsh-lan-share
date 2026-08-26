@@ -46,6 +46,29 @@ lan_share_start → {
 - **敏感文件隐藏**：默认隐藏 `.env`、凭据类（`credentials.yaml`、`.netrc`）、密钥（`*.pem/*.key/*.pfx`）、`node_modules`、`.git` 等；
 - **监听地址可收紧**：settings 里 `host: 127.0.0.1` 可只让本机代理接入。
 
+### 访问控制（口令 / 到期 / 权限）
+
+除了启动时生成的随机 token（长期 + 最高权限），可额外设置**固定口令**，每个口令独立控制：
+
+| 字段 | 说明 |
+| --- | --- |
+| `password` | 口令，允许弱口令（不做强度校验） |
+| `role` | `read`（仅浏览/下载）或 `write`（最高：可上传/删除/移动） |
+| `expiresIn` | 到期：`8h` / `3d` / `2mo` / `long`（缺省=长期） |
+
+在 `lan_share_start` 传入 `passwords`，或用 settings `lan-share.passwords` 预设：
+
+```
+lan_share_start → { passwords: [
+  { password: "family", role: "read",  expiresIn: "3d" },
+  { password: "admin",  role: "write", expiresIn: "long" },
+] }
+```
+
+浏览器访问时输入对应口令即可（`?password=` 或 `X-Password` 头）。
+
+**免口令全开（明确授权）**：`allowOpenAccess: true`（或 `lan_share_start` 的 `open: true`）时豁免口令门禁——局域网内任何设备免口令访问。默认关闭，仅在明确授权时开启。
+
 ## 安装
 
 ```yaml

@@ -29,6 +29,7 @@ import {
   lanIps,
   countFiles,
   resolveSafe,
+  expiresAtFrom,
   DEFAULT_PORT,
   DEFAULT_RATE_LIMIT,
   type LanShareState,
@@ -46,6 +47,8 @@ interface LanShareSettings {
   readOnly: boolean
   rateLimitPerMin: number
   hideSensitive: boolean
+  allowOpenAccess: boolean
+  passwords: { password: string; role: 'read' | 'write'; expiresIn?: string }[]
 }
 
 const DEFAULT_SETTINGS: LanShareSettings = {
@@ -54,6 +57,8 @@ const DEFAULT_SETTINGS: LanShareSettings = {
   readOnly: false,
   rateLimitPerMin: DEFAULT_RATE_LIMIT,
   hideSensitive: true,
+  allowOpenAccess: false,
+  passwords: [],
 }
 
 const LanShareSettingsSchema = Schema.object({
@@ -62,6 +67,16 @@ const LanShareSettingsSchema = Schema.object({
   readOnly: Schema.boolean().default(false).description('只读模式（禁止上传/删除/移动）'),
   rateLimitPerMin: Schema.number().min(1).max(10000).default(DEFAULT_RATE_LIMIT).description('每 IP 每分钟请求上限'),
   hideSensitive: Schema.boolean().default(true).description('隐藏 .env/密钥/凭据类文件'),
+  allowOpenAccess: Schema.boolean().default(false).description('明确授权：豁免口令门禁（局域网内免口令访问）'),
+  passwords: Schema.array(
+    Schema.object({
+      password: Schema.string().required().description('口令（允许弱口令）'),
+      role: Schema.string().default('read').description('角色：read | write'),
+      expiresIn: Schema.string().description('到期：8h / 3d / 2mo / long'),
+    }),
+  )
+    .default([])
+    .description('预设口令列表'),
 })
 
 export function apply(ctx: Context): void {
@@ -119,6 +134,7 @@ export function apply(ctx: Context): void {
       urls,
       token: server ? server.token : '',
       lastError,
+      open: server ? server.open : false,
     }
   }
 
@@ -166,6 +182,23 @@ export function apply(ctx: Context): void {
           type: 'string',
           description: 'Subdirectory of the workspace to share (default: workspace root).',
         },
+        open: {
+          type: 'boolean',
+          description: 'Explicit authorization: no-token / full LAN access (default from settings).',
+        },
+        passwords: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              password: { type: 'string' },
+              role: { type: 'string' },
+              expiresIn: { type: 'string' },
+            },
+          },
+          description: 'Additional passwords, each with a role and optional expiry (8h/3d/2mo/long).',
+        },
       },
       output: {
         schema: { type: 'string' },
@@ -176,12 +209,23 @@ export function apply(ctx: Context): void {
         stop()
         const ws = workspaceOf(exec)
         // dir 是工作区子目录
+        const pwInput = Array.isArray(args.passwords) && args.passwords.length
+          ? (args.passwords as { password?: string; role?: string; expiresIn?: string }[])
+          : settings.passwords
         const opts: LanShareOptions = {
           port: typeof args.port === 'number' ? args.port : settings.port,
           host: settings.host,
           root: typeof args.dir === 'string' && args.dir ? joinSafe(ws, args.dir) : ws,
           readOnly: typeof args.readOnly === 'boolean' ? args.readOnly : settings.readOnly,
           token: typeof args.token === 'string' && args.token ? args.token : undefined,
+          allowOpenAccess: typeof args.open === 'boolean' ? args.open : settings.allowOpenAccess,
+          credentials: pwInput
+            .filter((p) => p && p.password)
+            .map((p) => ({
+              password: String(p.password),
+              role: p.role === 'write' ? 'write' : 'read',
+              expiresAt: expiresAtFrom(p.expiresIn),
+            })),
           rateLimitPerMin: settings.rateLimitPerMin,
           hideSensitive: settings.hideSensitive,
         }

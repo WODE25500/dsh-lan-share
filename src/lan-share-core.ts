@@ -34,6 +34,20 @@ export interface LanShareOptions {
   rateLimitPerMin?: number
   /** 是否隐藏 .env / 凭据类敏感文件（默认 true）。 */
   hideSensitive?: boolean
+  /** 明确授权：豁免口令门禁（局域网内免口令访问）。默认 false。 */
+  allowOpenAccess?: boolean
+  /** 额外口令（含各自权限与到期时间）。 */
+  credentials?: LanCredential[]
+}
+
+/** 访问权限档位。 */
+export type LanRole = 'read' | 'write'
+
+/** 单个口令。expiresAt 缺省=长期。 */
+export interface LanCredential {
+  password: string
+  role: LanRole
+  expiresAt?: number
 }
 
 export interface LanShareState {
@@ -45,6 +59,7 @@ export interface LanShareState {
   urls: string[]
   token: string
   lastError: string
+  open: boolean
 }
 
 export const DEFAULT_PORT = 3980
@@ -69,6 +84,18 @@ export function lanIps(): string[] {
 /** 生成随机 token。 */
 export function randomToken(bytes = 16): string {
   return randomBytes(bytes).toString('hex')
+}
+
+/** 解析「8h / 3d / 2mo / long」为绝对到期时间戳(ms)；长期/无效返回 undefined。 */
+export function expiresAtFrom(expiresIn?: string): number | undefined {
+  const s = (expiresIn ?? '').trim().toLowerCase()
+  if (!s || s === 'long' || s === 'permanent' || s === 'forever') return undefined
+  const m = /^(\d+)\s*(h|hours?|d|days?|mo|months?)$/.exec(s)
+  if (!m) return undefined
+  const n = parseInt(m[1]!, 10)
+  const u = m[2]!
+  const mult = /^h/.test(u) ? 3_600_000 : /^d/.test(u) ? 86_400_000 : /^m/.test(u) ? 30 * 86_400_000 : undefined
+  return mult == null ? undefined : Date.now() + n * mult
 }
 
 /** 校验路径位于根内；越界抛错。 */
@@ -169,7 +196,7 @@ export function moveEntry(root: string, from: string, to: string): void {
 export function createShareServer(
   opts: LanShareOptions,
   state?: (s: Partial<LanShareState>) => void,
-): { server: Server; urls: string[]; token: string; port: number; host: string } {
+): { server: Server; urls: string[]; token: string; port: number; host: string; open: boolean } {
   const port = opts.port ?? DEFAULT_PORT
   const host = opts.host ?? '0.0.0.0'
   const root = resolve(opts.root ?? process.cwd())
@@ -177,9 +204,20 @@ export function createShareServer(
   const token = opts.token ?? randomToken()
   const rateLimit = opts.rateLimitPerMin ?? DEFAULT_RATE_LIMIT
   const hideSensitive = opts.hideSensitive ?? true
+  const open = opts.allowOpenAccess ?? false
+
+  // 口令表：现有 token 作为「长期 + write」的兼容全权口令
+  const credMap = new Map<string, LanCredential>()
+  if (token) credMap.set(token, { password: token, role: 'write' })
+  for (const c of opts.credentials ?? []) {
+    if (c && c.password) {
+      const role: LanRole = c.role === 'write' ? 'write' : 'read'
+      if (!credMap.has(c.password)) credMap.set(c.password, { password: c.password, role, expiresAt: c.expiresAt })
+    }
+  }
 
   const rateMap = new Map<string, number[]>()
-  const urls = lanIps().map((ip) => `http://${ip}:${port}/?token=${token}`)
+  const urls = lanIps().map((ip) => (open ? `http://${ip}:${port}/` : `http://${ip}:${port}/?token=${token}`))
 
   const server = createServer((req, res) => {
     // CORS（同源浏览器不需要，但允许命令行/脚本访问）
@@ -204,12 +242,21 @@ export function createShareServer(
     window.push(now)
     rateMap.set(ip, window)
 
-    // token 校验
+    // 口令/令牌校验：open 免口令全开；否则按口令表匹配，命中且未过期才放行
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
-    const qToken = url.searchParams.get('token')
-    const hToken = req.headers['x-token']
-    const ok = qToken === token || hToken === token
-    if (!ok) {
+    let access: LanRole | null = null
+    if (open) {
+      access = 'write'
+    } else {
+      const qPass = url.searchParams.get('password') ?? url.searchParams.get('token')
+      const rawH = req.headers['x-password'] ?? req.headers['x-token']
+      const hPass = Array.isArray(rawH) ? rawH[0] : rawH
+      const cred = (qPass ?? hPass) ? credMap.get((qPass ?? hPass) as string) : undefined
+      if (cred && (cred.expiresAt == null || cred.expiresAt > Date.now())) {
+        access = cred.role
+      }
+    }
+    if (access === null) {
       // 首页给输入框，其余 API 直接 401
       if (url.pathname === '/' && req.method === 'GET') {
         res.writeHead(401, { 'Content-Type': 'text/html' })
@@ -222,7 +269,7 @@ export function createShareServer(
     }
 
     try {
-      handle(req, res, url, root, readOnly, hideSensitive)
+      handle(req, res, url, root, readOnly, hideSensitive, access, open)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       res.writeHead(400, { 'Content-Type': 'text/plain' })
@@ -234,7 +281,7 @@ export function createShareServer(
     state?.({ running: false, lastError: err.message })
   })
 
-  return { server, urls, token, port, host }
+  return { server, urls, token, port, host, open }
 }
 
 function handle(
@@ -244,13 +291,15 @@ function handle(
   root: string,
   readOnly: boolean,
   hideSensitive: boolean,
+  access: LanRole,
+  open: boolean,
 ): void {
   const p = url.pathname
 
   // 首页（浏览器界面）
   if (p === '/' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    res.end(indexHtml(readOnly))
+    res.end(indexHtml(access === 'write' && !readOnly, open))
     return
   }
 
@@ -283,6 +332,7 @@ function handle(
 
   // 上传（读写模式）
   if (p === '/api/upload' && req.method === 'POST') {
+    if (access !== 'write') throw new Error('无写权限')
     if (readOnly) throw new Error('只读模式：禁止上传')
     const rel = url.searchParams.get('path') || ''
     if (!rel) throw new Error('缺少 path 参数')
@@ -304,6 +354,7 @@ function handle(
 
   // 删除（读写模式）
   if (p === '/api/delete' && req.method === 'DELETE') {
+    if (access !== 'write') throw new Error('无写权限')
     if (readOnly) throw new Error('只读模式：禁止删除')
     const rel = url.searchParams.get('path') || ''
     removeEntry(root, rel)
@@ -314,6 +365,7 @@ function handle(
 
   // 移动（读写模式）
   if (p === '/api/move' && req.method === 'POST') {
+    if (access !== 'write') throw new Error('无写权限')
     if (readOnly) throw new Error('只读模式：禁止移动')
     const from = url.searchParams.get('from') || ''
     const to = url.searchParams.get('to') || ''
@@ -334,13 +386,13 @@ function authPage(): string {
 </head><body><form method="get" action="/">
 <h2>🔒 dsh-lan-share</h2>
 <p style="color:#94a3b8">输入访问令牌（在 DSH 中运行 lan_share_status 查看）</p>
-<input type="password" name="token" placeholder="访问令牌" autofocus>
+<input type="password" name="password" placeholder="访问口令/令牌" autofocus>
 <button type="submit">进入</button>
 </form></body></html>`
 }
 
-function indexHtml(readOnly: boolean): string {
-  const modeBadge = readOnly ? '🛡️ 只读模式' : '✏️ 读写模式'
+function indexHtml(canWrite: boolean, open: boolean): string {
+  const modeBadge = open ? '🔓 免口令全开' : canWrite ? '✏️ 读写模式' : '🛡️ 只读模式'
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>dsh-lan-share · 工作区文件</title>
@@ -372,14 +424,14 @@ input[type=file]{display:none}
 </style></head><body>
 <header><h1>📁 工作区文件</h1><span class="badge">${modeBadge}</span></header>
 <div class="crumbs" id="crumbs"></div>
-${readOnly ? '' : `<div class="upload-zone" id="zone">点击或拖拽文件到此处上传到当前目录</div><input type="file" id="file" multiple>`}
+${canWrite ? `<div class="upload-zone" id="zone">点击或拖拽文件到此处上传到当前目录</div><input type="file" id="file" multiple>` : ''}
 <table><thead><tr><th>名称</th><th>大小</th><th>操作</th></tr></thead><tbody id="tbody"></tbody></table>
 <div class="empty" id="empty" style="display:none">（空目录）</div>
 <script>
-const token = new URLSearchParams(location.search).get('token') || '';
-const READONLY = ${readOnly};
+const tok = new URLSearchParams(location.search).get('password') || new URLSearchParams(location.search).get('token') || '';
+const READONLY = ${!canWrite};
 let cur = '.';
-function q(p){return '?path='+encodeURIComponent(p)+(token?'&token='+encodeURIComponent(token):'')}
+function q(p){return '?path='+encodeURIComponent(p)+(tok?'&password='+encodeURIComponent(tok):'')}
 async function load(dir){
   const r = await fetch('/api/list'+q(dir));
   if(r.status===401){location.href='/';return}
@@ -425,7 +477,7 @@ async function upload(files){
     const path=join(cur,f.name);
     const fd=new FormData();fd.append('file',f);
     // 用 fetch + URL path 传递目录（FormData 只传内容）
-    const r=await fetch('/api/upload?path='+encodeURIComponent(path)+(token?'&token='+encodeURIComponent(token):''),{method:'POST',body:f});
+    const r=await fetch('/api/upload?path='+encodeURIComponent(path)+(tok?'&password='+encodeURIComponent(tok):''),{method:'POST',body:f});
     if(!r.ok)alert('上传失败: '+path);
   }
   load(cur);

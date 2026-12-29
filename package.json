@@ -13,8 +13,12 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "tsc -p tsconfig.json",
-    "test": "vitest run tests",
+    "build:rust": "cargo build --manifest-path rust-core/Cargo.toml --release",
+    "test": "vitest run tests/lan-share.test.ts tests/index-adapter.test.ts",
+    "test:rust-e2e": "npm run build:rust && vitest run tests-e2e",
+    "check:rust": "cargo fmt --manifest-path rust-core/Cargo.toml --check && cargo clippy --manifest-path rust-core/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path rust-core/Cargo.toml",
     "check": "npm run typecheck && npm test && npm run build",
+    "check:all": "npm run check && npm run check:rust && npm run test:rust-e2e",
     "prepack": "npm run build"
   },
   "peerDependencies": {
@@ -37,6 +41,10 @@
   "files": [
     "lib",
     "src",
+    "rust-core/Cargo.toml",
+    "rust-core/Cargo.lock",
+    "rust-core/src",
+    "docs/rust-core.md",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"

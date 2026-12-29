@@ -10,7 +10,7 @@
  *   - lan_share_stop    停止共享
  *
  * settings 命名空间 `lan-share`（可选）：
- *   port / host / readOnly / rateLimitPerMin / hideSensitive
+ *   port / host / readOnly / rateLimitPerMin / maxUploadBytes / hideSensitive
  *
  * 安全：token 门禁；路径边界（工作区内）；只读模式禁变更；每 IP 限流；
  * 隐藏 .env / 密钥 / node_modules / .git。
@@ -32,6 +32,7 @@ import {
   expiresAtFrom,
   DEFAULT_PORT,
   DEFAULT_RATE_LIMIT,
+  DEFAULT_MAX_UPLOAD_BYTES,
   type LanShareState,
   type LanShareOptions,
 } from './lan-share-core.js'
@@ -46,6 +47,7 @@ interface LanShareSettings {
   host: string
   readOnly: boolean
   rateLimitPerMin: number
+  maxUploadBytes: number
   hideSensitive: boolean
   allowOpenAccess: boolean
   passwords: { password: string; role: 'read' | 'write'; expiresIn?: string }[]
@@ -56,6 +58,7 @@ const DEFAULT_SETTINGS: LanShareSettings = {
   host: '0.0.0.0',
   readOnly: false,
   rateLimitPerMin: DEFAULT_RATE_LIMIT,
+  maxUploadBytes: DEFAULT_MAX_UPLOAD_BYTES,
   hideSensitive: true,
   allowOpenAccess: false,
   passwords: [],
@@ -66,6 +69,7 @@ const LanShareSettingsSchema = Schema.object({
   host: Schema.string().default('0.0.0.0').description('监听地址（0.0.0.0=全局域网；127.0.0.1=仅本机）'),
   readOnly: Schema.boolean().default(false).description('只读模式（禁止上传/删除/移动）'),
   rateLimitPerMin: Schema.number().min(1).max(10000).default(DEFAULT_RATE_LIMIT).description('每 IP 每分钟请求上限'),
+  maxUploadBytes: Schema.number().min(1).default(DEFAULT_MAX_UPLOAD_BYTES).description('单次上传最大字节数（默认 100 MiB）'),
   hideSensitive: Schema.boolean().default(true).description('隐藏 .env/密钥/凭据类文件'),
   allowOpenAccess: Schema.boolean().default(false).description('明确授权：豁免口令门禁（局域网内免口令访问）'),
   passwords: Schema.array(
@@ -174,6 +178,10 @@ export function apply(ctx: Context): void {
           type: 'boolean',
           description: 'Read-only mode: browse/download only, no upload/delete/move (default from settings).',
         },
+        maxUploadBytes: {
+          type: 'integer',
+          description: `Maximum bytes per upload (default ${DEFAULT_MAX_UPLOAD_BYTES}, or from settings).`,
+        },
         token: {
           type: 'string',
           description: 'Custom access token (default: random).',
@@ -219,6 +227,7 @@ export function apply(ctx: Context): void {
           readOnly: typeof args.readOnly === 'boolean' ? args.readOnly : settings.readOnly,
           token: typeof args.token === 'string' && args.token ? args.token : undefined,
           allowOpenAccess: typeof args.open === 'boolean' ? args.open : settings.allowOpenAccess,
+          maxUploadBytes: typeof args.maxUploadBytes === 'number' ? args.maxUploadBytes : settings.maxUploadBytes,
           credentials: pwInput
             .filter((p) => p && p.password)
             .map((p) => ({

@@ -1,7 +1,8 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, symlinkSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { request as httpRequest } from 'node:http'
 import { createShareServer, resolveSafe, listDir, countFiles, randomToken, expiresAtFrom } from '../src/lan-share-core.js'
 
 let dir: string
@@ -17,6 +18,10 @@ beforeAll(async () => {
   writeFileSync(join(dir, 'sub', 'data.json'), '{"a":1}')
   writeFileSync(join(dir, '.env'), 'SECRET=1')
   writeFileSync(join(dir, 'secret.key'), 'key-material')
+  writeFileSync(join(dir, '.dsh-mem.db'), 'database')
+  writeFileSync(join(dir, '.dsh-mem.db-wal'), 'wal')
+  writeFileSync(join(dir, '.dsh-mem.db-shm'), 'shm')
+  writeFileSync(join(dir, '.dsh-mem.db-journal'), 'journal')
 
   token = randomToken()
   server = createShareServer({ root: dir, port: 0, token })
@@ -105,6 +110,18 @@ describe('list & download', () => {
     const r2 = await req(`/api/download?path=secret.key&token=${token}`)
     expect(r2.status).toBe(400)
   })
+
+  it('hides and rejects downloads of the default memory database files', async () => {
+    const hiddenNames = ['.dsh-mem.db', '.dsh-mem.db-wal', '.dsh-mem.db-shm', '.dsh-mem.db-journal']
+    const list = await req(`/api/list?token=${token}`)
+    const data = (await list.json()) as { entries: { name: string }[] }
+    const names = data.entries.map((e) => e.name)
+    for (const name of hiddenNames) {
+      expect(names).not.toContain(name)
+      const download = await req(`/api/download?path=${name}&token=${token}`)
+      expect(download.status).toBe(400)
+    }
+  })
 })
 
 describe('read-write mode', () => {
@@ -146,6 +163,108 @@ describe('read-write mode', () => {
     const r = await req(`/api/move?from=sub/new.txt&to=sub/moved.txt&token=${token}`, { method: 'POST' })
     expect(r.status).toBe(200)
     expect(readFileSync(join(dir, 'sub', 'moved.txt'), 'utf8')).toBe('nested')
+  })
+})
+
+describe('upload safety', () => {
+  async function start(root: string, maxUploadBytes?: number) {
+    const s = createShareServer({ root, port: 0, token, maxUploadBytes })
+    await new Promise<void>((r) => s.server.listen(0, '127.0.0.1', r))
+    const p = (s.server.address() as { port: number }).port
+    return { s, p }
+  }
+
+  async function close(s: ReturnType<typeof createShareServer>) {
+    await new Promise<void>((r) => s.server.close(() => r()))
+  }
+
+  async function waitFor(predicate: () => boolean, message: string): Promise<void> {
+    const deadline = Date.now() + 2_000
+    while (!predicate()) {
+      if (Date.now() >= deadline) throw new Error(message)
+      await new Promise((r) => setTimeout(r, 10))
+    }
+  }
+
+  it('replaces an existing destination after a complete upload', async () => {
+    const uploadDir = mkdtempSync(join(tmpdir(), 'dsh-lan-share-atomic-'))
+    writeFileSync(join(uploadDir, 'existing.txt'), 'original')
+    const { s, p } = await start(uploadDir)
+    try {
+      const r = await fetch(`http://127.0.0.1:${p}/api/upload?path=existing.txt&token=${token}`, {
+        method: 'POST',
+        body: 'replacement',
+      })
+      expect(r.status).toBe(200)
+      expect(readFileSync(join(uploadDir, 'existing.txt'), 'utf8')).toBe('replacement')
+      expect(readdirSync(uploadDir)).toEqual(['existing.txt'])
+    } finally {
+      await close(s)
+      rmSync(uploadDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects an oversized upload and preserves an existing destination', async () => {
+    const uploadDir = mkdtempSync(join(tmpdir(), 'dsh-lan-share-limit-'))
+    writeFileSync(join(uploadDir, 'existing.txt'), 'original')
+    const { s, p } = await start(uploadDir, 8)
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const request = httpRequest(
+          {
+            hostname: '127.0.0.1',
+            port: p,
+            path: `/api/upload?path=existing.txt&token=${token}`,
+            method: 'POST',
+          },
+          (response) => {
+            response.resume()
+            response.once('end', () => resolve(response.statusCode ?? 0))
+          },
+        )
+        request.once('error', reject)
+        request.write('larger-')
+        request.end('than-limit')
+      })
+      expect(status).toBe(413)
+      expect(readFileSync(join(uploadDir, 'existing.txt'), 'utf8')).toBe('original')
+      expect(readdirSync(uploadDir)).toEqual(['existing.txt'])
+    } finally {
+      await close(s)
+      rmSync(uploadDir, { recursive: true, force: true })
+    }
+  })
+
+  it('cleans up and preserves an existing destination when the request disconnects', async () => {
+    const uploadDir = mkdtempSync(join(tmpdir(), 'dsh-lan-share-abort-'))
+    const destination = join(uploadDir, 'existing.txt')
+    writeFileSync(destination, 'original')
+    const { s, p } = await start(uploadDir, 1024)
+    try {
+      const client = httpRequest({
+        hostname: '127.0.0.1',
+        port: p,
+        path: `/api/upload?path=existing.txt&token=${token}`,
+        method: 'POST',
+        headers: { 'Content-Length': '100' },
+      })
+      client.on('error', () => {
+        /* expected when the client aborts */
+      })
+      client.write('partial')
+
+      await waitFor(
+        () => readdirSync(uploadDir).length > 1 || readFileSync(destination, 'utf8') !== 'original',
+        'upload request was not processed',
+      )
+      client.destroy()
+
+      await waitFor(() => readdirSync(uploadDir).length === 1, 'temporary upload file was not removed')
+      expect(readFileSync(destination, 'utf8')).toBe('original')
+    } finally {
+      await close(s)
+      rmSync(uploadDir, { recursive: true, force: true })
+    }
   })
 })
 
@@ -275,6 +394,20 @@ describe('expiresAtFrom', () => {
     expect(expiresAtFrom('2mo')!).toBeGreaterThan(Date.now() + 59 * 86400_000)
     expect(expiresAtFrom('long')).toBeUndefined()
     expect(expiresAtFrom(undefined)).toBeUndefined()
+  })
+
+  it('rejects invalid non-empty expiry units', () => {
+    expect(() => expiresAtFrom('8w')).toThrow()
+    expect(() => expiresAtFrom('3years')).toThrow()
+    expect(() => expiresAtFrom('later')).toThrow()
+    expect(() => expiresAtFrom('   ')).toThrow()
+  })
+
+  it('rejects invalid non-empty expiry values', () => {
+    expect(() => expiresAtFrom('0h')).toThrow()
+    expect(() => expiresAtFrom('-1d')).toThrow()
+    expect(() => expiresAtFrom('1.5h')).toThrow()
+    expect(() => expiresAtFrom('999999999999999999999d')).toThrow()
   })
 })
 

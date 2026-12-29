@@ -17,6 +17,8 @@ import { readdirSync, statSync, createReadStream, createWriteStream, mkdirSync, 
 import { join, resolve, relative, extname, basename, dirname, isAbsolute, sep } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
+import { Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
 export interface LanShareOptions {
@@ -32,6 +34,8 @@ export interface LanShareOptions {
   token?: string
   /** 每 IP 每分钟请求上限（默认 120）。 */
   rateLimitPerMin?: number
+  /** 单次上传字节上限（默认 100 MiB）。 */
+  maxUploadBytes?: number
   /** 是否隐藏 .env / 凭据类敏感文件（默认 true）。 */
   hideSensitive?: boolean
   /** 明确授权：豁免口令门禁（局域网内免口令访问）。默认 false。 */
@@ -64,8 +68,20 @@ export interface LanShareState {
 
 export const DEFAULT_PORT = 3980
 export const DEFAULT_RATE_LIMIT = 120
+export const DEFAULT_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
-const SENSITIVE_NAMES = new Set(['.env', '.credentials.yaml', 'credentials.yaml', '.netrc', 'id_rsa', 'id_ed25519'])
+const SENSITIVE_NAMES = new Set([
+  '.env',
+  '.credentials.yaml',
+  'credentials.yaml',
+  '.netrc',
+  'id_rsa',
+  'id_ed25519',
+  '.dsh-mem.db',
+  '.dsh-mem.db-wal',
+  '.dsh-mem.db-shm',
+  '.dsh-mem.db-journal',
+])
 const SENSITIVE_EXTS = new Set(['.pem', '.key', '.pfx', '.p12'])
 const HIDDEN_DIRS = new Set(['node_modules', '.git', '.dsh', '__pycache__', '.venv', 'venv'])
 
@@ -86,16 +102,25 @@ export function randomToken(bytes = 16): string {
   return randomBytes(bytes).toString('hex')
 }
 
-/** 解析「8h / 3d / 2mo / long」为绝对到期时间戳(ms)；长期/无效返回 undefined。 */
+/** 解析「8h / 3d / 2mo / long」为绝对到期时间戳(ms)；长期返回 undefined，非空无效值抛错。 */
 export function expiresAtFrom(expiresIn?: string): number | undefined {
-  const s = (expiresIn ?? '').trim().toLowerCase()
-  if (!s || s === 'long' || s === 'permanent' || s === 'forever') return undefined
+  const raw = expiresIn ?? ''
+  const s = raw.trim().toLowerCase()
+  if (!s) {
+    if (raw.length === 0) return undefined
+    throw new Error(`无效的到期时间: ${expiresIn}`)
+  }
+  if (s === 'long' || s === 'permanent' || s === 'forever') return undefined
   const m = /^(\d+)\s*(h|hours?|d|days?|mo|months?)$/.exec(s)
-  if (!m) return undefined
-  const n = parseInt(m[1]!, 10)
+  if (!m) throw new Error(`无效的到期时间: ${expiresIn}`)
+  const n = Number(m[1])
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`无效的到期时间: ${expiresIn}`)
   const u = m[2]!
   const mult = /^h/.test(u) ? 3_600_000 : /^d/.test(u) ? 86_400_000 : /^m/.test(u) ? 30 * 86_400_000 : undefined
-  return mult == null ? undefined : Date.now() + n * mult
+  if (mult == null) throw new Error(`无效的到期时间: ${expiresIn}`)
+  const expiresAt = Date.now() + n * mult
+  if (!Number.isSafeInteger(expiresAt)) throw new Error(`无效的到期时间: ${expiresIn}`)
+  return expiresAt
 }
 
 /** 校验路径位于根内；越界抛错。 */
@@ -203,6 +228,10 @@ export function createShareServer(
   const readOnly = opts.readOnly ?? false
   const token = opts.token ?? randomToken()
   const rateLimit = opts.rateLimitPerMin ?? DEFAULT_RATE_LIMIT
+  const maxUploadBytes = opts.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES
+  if (!Number.isSafeInteger(maxUploadBytes) || maxUploadBytes <= 0) {
+    throw new Error('maxUploadBytes 必须为正整数')
+  }
   const hideSensitive = opts.hideSensitive ?? true
   const open = opts.allowOpenAccess ?? false
 
@@ -269,7 +298,7 @@ export function createShareServer(
     }
 
     try {
-      handle(req, res, url, root, readOnly, hideSensitive, access, open)
+      handle(req, res, url, root, readOnly, maxUploadBytes, hideSensitive, access, open)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       res.writeHead(400, { 'Content-Type': 'text/plain' })
@@ -290,6 +319,7 @@ function handle(
   url: URL,
   root: string,
   readOnly: boolean,
+  maxUploadBytes: number,
   hideSensitive: boolean,
   access: LanRole,
   open: boolean,
@@ -339,16 +369,7 @@ function handle(
     const abs = resolveSafe(root, rel)
     if (existsSync(abs) && statSync(abs).isDirectory()) throw new Error('目标已存在且为目录')
     mkdirSync(dirname(abs), { recursive: true })
-    const ws = createWriteStream(abs)
-    req.pipe(ws)
-    ws.on('finish', () => {
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ ok: true, path: rel }))
-    })
-    ws.on('error', (err) => {
-      res.writeHead(500, { 'Content-Type': 'text/plain' })
-      res.end(`upload error: ${err.message}`)
-    })
+    void uploadFile(req, res, abs, rel, maxUploadBytes)
     return
   }
 
@@ -377,6 +398,110 @@ function handle(
 
   res.writeHead(404, { 'Content-Type': 'text/plain' })
   res.end('not found')
+}
+
+class UploadSizeLimitError extends Error {
+  constructor(limit: number) {
+    super(`上传内容超过 ${limit} 字节上限`)
+    this.name = 'UploadSizeLimitError'
+  }
+}
+
+async function uploadFile(
+  req: IncomingMessage,
+  res: ServerResponse,
+  destination: string,
+  rel: string,
+  maxUploadBytes: number,
+): Promise<void> {
+  const declaredLength = Number(req.headers['content-length'])
+  if (Number.isFinite(declaredLength) && declaredLength > maxUploadBytes) {
+    req.resume()
+    if (!res.destroyed) {
+      res.writeHead(413, { 'Content-Type': 'text/plain' })
+      res.end('upload too large')
+    }
+    return
+  }
+
+  const tempPath = join(dirname(destination), `.dsh-upload-${process.pid}-${randomToken()}.tmp`)
+  let committed = false
+  const cleanup = () => {
+    if (committed) return
+    try {
+      rmSync(tempPath, { force: true })
+    } catch {
+      /* best-effort cleanup after a failed upload */
+    }
+  }
+
+  try {
+    await receiveUpload(req, res, tempPath, maxUploadBytes)
+    renameSync(tempPath, destination)
+    committed = true
+    if (!res.destroyed) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, path: rel }))
+    }
+  } catch (err) {
+    cleanup()
+    if (res.destroyed || res.writableEnded || res.headersSent) return
+    if (err instanceof UploadSizeLimitError) {
+      res.writeHead(413, { 'Content-Type': 'text/plain' })
+      res.end('upload too large')
+    } else if (req.aborted || req.destroyed) {
+      res.writeHead(400, { 'Content-Type': 'text/plain' })
+      res.end('upload aborted')
+    } else {
+      res.writeHead(500, { 'Content-Type': 'text/plain' })
+      res.end('upload error')
+    }
+  } finally {
+    cleanup()
+  }
+}
+
+async function receiveUpload(
+  req: IncomingMessage,
+  res: ServerResponse,
+  tempPath: string,
+  maxUploadBytes: number,
+): Promise<void> {
+  const ws = createWriteStream(tempPath, { flags: 'wx' })
+  let received = 0
+  const limiter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      received += chunk.length
+      if (received > maxUploadBytes) {
+        callback(new UploadSizeLimitError(maxUploadBytes))
+        return
+      }
+      callback(null, chunk)
+    },
+  })
+
+  const onAborted = () => limiter.destroy(new Error('upload aborted'))
+  const onRequestError = (err: Error) => limiter.destroy(err)
+  const onResponseClose = () => {
+    if (!res.writableEnded) limiter.destroy(new Error('client disconnected'))
+  }
+
+  req.once('aborted', onAborted)
+  req.once('error', onRequestError)
+  res.once('close', onResponseClose)
+  const completion = pipeline(limiter, ws)
+  req.pipe(limiter)
+
+  try {
+    await completion
+    if (!req.complete) throw new Error('upload incomplete')
+  } finally {
+    req.off('aborted', onAborted)
+    req.off('error', onRequestError)
+    res.off('close', onResponseClose)
+    req.unpipe(limiter)
+    if (!req.readableEnded) req.resume()
+  }
 }
 
 function authPage(): string {
